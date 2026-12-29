@@ -84,9 +84,11 @@ function useWebRTC({ socketRef = null, rtcConfig = {} }) {
     remoteSocketID.current = to;
 
     // Create data channel (sender side)
+    // Reliable + ordered: SCTP retransmits until delivered (no maxRetransmits —
+    // that would make the channel partially reliable and silently drop chunks).
+    // Per-chunk CRC-32 + NACK retries (utils/transfer) layer app-level integrity on top.
     dataChannel.current = peerRef.current.createDataChannel("file-transfer", {
       ordered: true,
-      maxRetransmits: 3,
       priority: "high",
     });
 

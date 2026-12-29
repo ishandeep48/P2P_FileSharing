@@ -1,6 +1,7 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import useFileReceive from '../src/hooks/useFileReceive';
+import { encodeChunk, CHUNK_HEADER_SIZE } from '../src/utils/transfer';
 
 // Mock File System Access API
 const mockShowSaveFilePicker = vi.fn();
@@ -8,6 +9,10 @@ const mockCreateWritable = vi.fn();
 const mockClose = vi.fn();
 
 global.window.showSaveFilePicker = mockShowSaveFilePicker;
+
+// Builds a valid framed chunk: [index][checksum][zero-filled payload]
+const framedChunk = (index, byteLength) =>
+  encodeChunk(index, new Uint8Array(byteLength));
 
 describe('useFileReceive Hook', () => {
   let config;
@@ -22,6 +27,7 @@ describe('useFileReceive Hook', () => {
       current: {
         readyState: 'open',
         send: vi.fn(),
+        close: vi.fn(),
       },
     };
 
@@ -32,6 +38,7 @@ describe('useFileReceive Hook', () => {
 
     const setTransferCompletion = vi.fn();
     const setReceiverSpeed = vi.fn();
+    const setAverageSpeed = vi.fn();
     const setShowApprove = vi.fn();
     const setIsReadyToDownload = vi.fn();
 
@@ -45,6 +52,7 @@ describe('useFileReceive Hook', () => {
       isMetaDataReceivedRef: { current: false },
       setTransferCompletion,
       setReceiverSpeed,
+      setAverageSpeed,
       setShowApprove,
       setIsReadyToDownload,
       byteSentRef: { current: 0 },
@@ -177,9 +185,14 @@ describe('useFileReceive Hook', () => {
       config.writableStream.current = mockWritableStream;
       mockWritableStream.close.mockClear();
       
-      const event = { data: '__EOF__' };
       const { result } = renderHook(() => useFileReceive(config));
 
+      // Deliver the file's only chunk first (fileSize 1024 < CHUNK_SIZE)
+      await act(async () => {
+        await result.current.handleMessage({ data: framedChunk(0, 8) });
+      });
+      
+      const event = { data: '__EOF__' };
       await act(async () => {
         await result.current.handleMessage(event);
       });
@@ -189,10 +202,15 @@ describe('useFileReceive Hook', () => {
 
     it('should send __EOF_ACK__ when EOF is received', async () => {
       config.isMetaDataReceivedRef.current = true;
+      config.writableStream.current = mockWritableStream;
       
-      const event = { data: '__EOF__' };
       const { result } = renderHook(() => useFileReceive(config));
 
+      await act(async () => {
+        await result.current.handleMessage({ data: framedChunk(0, 8) });
+      });
+      
+      const event = { data: '__EOF__' };
       await act(async () => {
         await result.current.handleMessage(event);
       });
@@ -202,10 +220,15 @@ describe('useFileReceive Hook', () => {
 
     it('should set transfer completion to 100% on EOF', async () => {
       config.isMetaDataReceivedRef.current = true;
+      config.writableStream.current = mockWritableStream;
       
-      const event = { data: '__EOF__' };
       const { result } = renderHook(() => useFileReceive(config));
 
+      await act(async () => {
+        await result.current.handleMessage({ data: framedChunk(0, 8) });
+      });
+      
+      const event = { data: '__EOF__' };
       await act(async () => {
         await result.current.handleMessage(event);
       });
@@ -215,10 +238,15 @@ describe('useFileReceive Hook', () => {
 
     it('should reset state after EOF', async () => {
       config.isMetaDataReceivedRef.current = true;
+      config.writableStream.current = mockWritableStream;
       
-      const event = { data: '__EOF__' };
       const { result } = renderHook(() => useFileReceive(config));
 
+      await act(async () => {
+        await result.current.handleMessage({ data: framedChunk(0, 8) });
+      });
+      
+      const event = { data: '__EOF__' };
       await act(async () => {
         await result.current.handleMessage(event);
       });
@@ -230,10 +258,15 @@ describe('useFileReceive Hook', () => {
 
     it('should send status false report after EOF', async () => {
       config.isMetaDataReceivedRef.current = true;
+      config.writableStream.current = mockWritableStream;
       
-      const event = { data: '__EOF__' };
       const { result } = renderHook(() => useFileReceive(config));
 
+      await act(async () => {
+        await result.current.handleMessage({ data: framedChunk(0, 8) });
+      });
+      
+      const event = { data: '__EOF__' };
       await act(async () => {
         await result.current.handleMessage(event);
       });
@@ -245,32 +278,28 @@ describe('useFileReceive Hook', () => {
   });
 
   describe('File Data Receiving', () => {
-    it('should write data chunks to writable stream', async () => {
+    it('should write verified chunk payloads to writable stream', async () => {
       config.isMetaDataReceivedRef.current = true;
       mockWritableStream.write.mockClear();
       config.writableStream.current = mockWritableStream;
       
-      const chunk = new ArrayBuffer(8);
-      Object.defineProperty(chunk, 'byteLength', { value: 8 });
-      
-      const event = { data: chunk };
+      const payload = new Uint8Array([1, 2, 3, 4, 5]);
+      const event = { data: encodeChunk(0, payload) };
       const { result } = renderHook(() => useFileReceive(config));
 
       await act(async () => {
         await result.current.handleMessage(event);
       });
 
-      expect(mockWritableStream.write).toHaveBeenCalledWith(chunk);
+      expect(mockWritableStream.write).toHaveBeenCalledTimes(1);
+      expect(new Uint8Array(mockWritableStream.write.mock.calls[0][0])).toEqual(payload);
     });
 
-    it('should update byteSentRef with chunk size', async () => {
+    it('should update byteSentRef with chunk payload size', async () => {
       config.isMetaDataReceivedRef.current = true;
       config.writableStream.current = mockWritableStream;
       
-      const chunk = new ArrayBuffer(8);
-      Object.defineProperty(chunk, 'byteLength', { value: 8 });
-      
-      const event = { data: chunk };
+      const event = { data: framedChunk(0, 8) };
       const { result } = renderHook(() => useFileReceive(config));
 
       await act(async () => {
@@ -284,10 +313,7 @@ describe('useFileReceive Hook', () => {
       config.isMetaDataReceivedRef.current = true;
       config.writableStream.current = mockWritableStream;
       
-      const chunk = new ArrayBuffer(512);
-      Object.defineProperty(chunk, 'byteLength', { value: 512 });
-      
-      const event = { data: chunk };
+      const event = { data: framedChunk(0, 512) };
       const { result } = renderHook(() => useFileReceive(config));
 
       await act(async () => {
@@ -304,10 +330,7 @@ describe('useFileReceive Hook', () => {
       // Set initial time to ensure timeDelta > 0
       config.lastChunkTimeRef.current = Date.now() - 1000;
       
-      const chunk = new ArrayBuffer(1024);
-      Object.defineProperty(chunk, 'byteLength', { value: 1024 });
-      
-      const event = { data: chunk };
+      const event = { data: framedChunk(0, 1024) };
       const { result } = renderHook(() => useFileReceive(config));
 
       await act(async () => {
@@ -321,10 +344,7 @@ describe('useFileReceive Hook', () => {
       config.isMetaDataReceivedRef.current = true;
       config.writableStream.current = mockWritableStream;
       
-      const chunk = new ArrayBuffer(8);
-      Object.defineProperty(chunk, 'byteLength', { value: 8 });
-      
-      const event = { data: chunk };
+      const event = { data: framedChunk(0, 8) };
       const { result } = renderHook(() => useFileReceive(config));
 
       await act(async () => {
@@ -334,13 +354,12 @@ describe('useFileReceive Hook', () => {
       expect(config.lastChunkTimeRef.current).toBeGreaterThan(0);
     });
 
-    it('should handle chunks with size property', async () => {
+    it('should handle Blob chunks (binaryType = "blob")', async () => {
       config.isMetaDataReceivedRef.current = true;
       config.writableStream.current = mockWritableStream;
       
-      const chunk = { data: new ArrayBuffer(8), size: 16 };
-      
-      const event = { data: chunk };
+      // A framed chunk delivered as a Blob (channel binaryType = "blob")
+      const event = { data: new Blob([encodeChunk(0, new Uint8Array(16))]) };
       const { result } = renderHook(() => useFileReceive(config));
 
       await act(async () => {
@@ -348,6 +367,265 @@ describe('useFileReceive Hook', () => {
       });
 
       expect(config.byteSentRef.current).toBe(16);
+    });
+  });
+
+  describe('Chunk Reliability (NACK / Retry)', () => {
+    it('should NACK a corrupted chunk and not write it', async () => {
+      config.isMetaDataReceivedRef.current = true;
+      config.writableStream.current = mockWritableStream;
+      mockWritableStream.write.mockClear();
+
+      const framed = encodeChunk(0, new Uint8Array([1, 2, 3, 4]));
+      new Uint8Array(framed)[CHUNK_HEADER_SIZE] ^= 0xff; // corrupt the payload
+
+      const { result } = renderHook(() => useFileReceive(config));
+
+      await act(async () => {
+        await result.current.handleMessage({ data: framed });
+      });
+
+      expect(mockDataChannel.current.send).toHaveBeenCalledWith(
+        JSON.stringify({ nack: 0 })
+      );
+      expect(mockWritableStream.write).not.toHaveBeenCalled();
+      expect(config.byteSentRef.current).toBe(0);
+    });
+
+    it('should stop retrying after 3 failed attempts and close the channel', async () => {
+      config.isMetaDataReceivedRef.current = true;
+      config.writableStream.current = mockWritableStream;
+
+      const framed = encodeChunk(0, new Uint8Array([1, 2, 3, 4]));
+      new Uint8Array(framed)[CHUNK_HEADER_SIZE] ^= 0xff;
+
+      const { result } = renderHook(() => useFileReceive(config));
+
+      // 3 NACKs are sent, the 4th failed attempt aborts the transfer
+      for (let i = 0; i < 4; i++) {
+        await act(async () => {
+          await result.current.handleMessage({ data: framed });
+        });
+      }
+
+      const nacks = mockDataChannel.current.send.mock.calls.filter(
+        ([data]) => typeof data === 'string' && data.includes('"nack"')
+      );
+      expect(nacks.length).toBe(3);
+      expect(mockDataChannel.current.close).toHaveBeenCalled();
+    });
+
+    it('should buffer out-of-order chunks and write them in order once the gap is filled', async () => {
+      config.isMetaDataReceivedRef.current = true;
+      config.writableStream.current = mockWritableStream;
+      mockWritableStream.write.mockClear();
+
+      const chunk0 = encodeChunk(0, new Uint8Array([10, 11]));
+      const chunk1 = encodeChunk(1, new Uint8Array([20, 21]));
+
+      const { result } = renderHook(() => useFileReceive(config));
+
+      // Chunk 1 arrives first (retransmit of chunk 0 is on its way)
+      await act(async () => {
+        await result.current.handleMessage({ data: chunk1 });
+      });
+      expect(mockWritableStream.write).not.toHaveBeenCalled();
+
+      // Chunk 0 arrives → both must be written, in order
+      await act(async () => {
+        await result.current.handleMessage({ data: chunk0 });
+      });
+
+      expect(mockWritableStream.write).toHaveBeenCalledTimes(2);
+      expect(new Uint8Array(mockWritableStream.write.mock.calls[0][0])).toEqual(
+        new Uint8Array([10, 11])
+      );
+      expect(new Uint8Array(mockWritableStream.write.mock.calls[1][0])).toEqual(
+        new Uint8Array([20, 21])
+      );
+    });
+
+    it('should ignore duplicate chunks', async () => {
+      config.isMetaDataReceivedRef.current = true;
+      config.writableStream.current = mockWritableStream;
+      mockWritableStream.write.mockClear();
+
+      const chunk0 = encodeChunk(0, new Uint8Array([1, 2]));
+
+      const { result } = renderHook(() => useFileReceive(config));
+
+      await act(async () => {
+        await result.current.handleMessage({ data: chunk0 });
+        await result.current.handleMessage({ data: chunk0 }); // duplicate retransmit
+      });
+
+      expect(mockWritableStream.write).toHaveBeenCalledTimes(1);
+    });
+
+    it('should wait for missing chunks on EOF, then complete after the retransmit arrives', async () => {
+      // 2-chunk file (fileSize = 2 * CHUNK_SIZE)
+      config.fileSizeRef.current = 2 * 256 * 1024;
+      config.isMetaDataReceivedRef.current = true;
+      config.writableStream.current = mockWritableStream;
+      mockWritableStream.write.mockClear();
+
+      const chunk0 = encodeChunk(0, new Uint8Array(8));
+      const chunk1 = encodeChunk(1, new Uint8Array(8));
+
+      const { result } = renderHook(() => useFileReceive(config));
+
+      // Only chunk 1 arrives; chunk 0 is missing
+      await act(async () => {
+        await result.current.handleMessage({ data: chunk1 });
+      });
+
+      // EOF arrives early → NACK the gap, do NOT ACK yet
+      await act(async () => {
+        await result.current.handleMessage({ data: '__EOF__' });
+      });
+      expect(mockDataChannel.current.send).toHaveBeenCalledWith(
+        JSON.stringify({ nack: 0 })
+      );
+      expect(mockDataChannel.current.send).not.toHaveBeenCalledWith('__EOF_ACK__');
+
+      // Retransmitted chunk 0 arrives → flush buffer + finalize
+      await act(async () => {
+        await result.current.handleMessage({ data: chunk0 });
+      });
+      expect(mockWritableStream.write).toHaveBeenCalledTimes(2);
+      expect(mockDataChannel.current.send).toHaveBeenCalledWith('__EOF_ACK__');
+      expect(config.setTransferCompletion).toHaveBeenLastCalledWith(100);
+    });
+  });
+
+  describe('Blob Fallback (Firefox / Safari)', () => {
+    afterEach(() => {
+      global.window.showSaveFilePicker = mockShowSaveFilePicker;
+    });
+
+    it('should signal ready without a save dialog when showSaveFilePicker is unavailable', async () => {
+      delete global.window.showSaveFilePicker;
+
+      const { result } = renderHook(() => useFileReceive(config));
+
+      await act(async () => {
+        await result.current.askForLocation();
+      });
+
+      expect(mockDataChannel.current.send).toHaveBeenCalledWith(
+        JSON.stringify({ status: true })
+      );
+      expect(mockWritableStream.write).not.toHaveBeenCalled();
+    });
+
+    it('should download the buffered file as a Blob on EOF', async () => {
+      delete global.window.showSaveFilePicker;
+
+      global.URL.createObjectURL = vi.fn(() => 'blob:mock-url');
+      global.URL.revokeObjectURL = vi.fn();
+      const clickSpy = vi
+        .spyOn(HTMLAnchorElement.prototype, 'click')
+        .mockImplementation(() => {});
+
+      config.isMetaDataReceivedRef.current = true;
+
+      const { result } = renderHook(() => useFileReceive(config));
+
+      // Fallback mode: approve → buffer chunks in memory
+      await act(async () => {
+        await result.current.askForLocation();
+      });
+
+      await act(async () => {
+        await result.current.handleMessage({
+          data: encodeChunk(0, new Uint8Array([1, 2, 3])),
+        });
+      });
+
+      // EOF → Blob download
+      await act(async () => {
+        await result.current.handleMessage({ data: '__EOF__' });
+      });
+
+      expect(global.URL.createObjectURL).toHaveBeenCalledTimes(1);
+      const blob = global.URL.createObjectURL.mock.calls[0][0];
+      expect(blob).toBeInstanceOf(Blob);
+      expect(blob.size).toBe(3);
+      expect(blob.type).toBe('text/plain');
+
+      expect(clickSpy).toHaveBeenCalled();
+      const anchor = clickSpy.mock.instances[0];
+      expect(anchor.download).toBe('test.txt');
+
+      clickSpy.mockRestore();
+    });
+
+    it('should reject files too large for the in-memory fallback', async () => {
+      delete global.window.showSaveFilePicker;
+      config.fileSizeRef.current = 2 * 1024 * 1024 * 1024; // 2 GB > 1 GB cap
+
+      const { result } = renderHook(() => useFileReceive(config));
+
+      await act(async () => {
+        await result.current.askForLocation();
+      });
+
+      // Clean refusal: channel closed (sender fails with "Transfer failed"),
+      // no ready-signal sent, fallback never enabled
+      expect(mockDataChannel.current.close).toHaveBeenCalled();
+      expect(mockDataChannel.current.send).not.toHaveBeenCalled();
+      expect(config.setIsReadyToDownload).toHaveBeenCalledWith(false);
+    });
+
+    it('should reset the fallback buffer when a new transfer starts', async () => {
+      delete global.window.showSaveFilePicker;
+
+      global.URL.createObjectURL = vi.fn(() => 'blob:mock-url');
+      global.URL.revokeObjectURL = vi.fn();
+      const clickSpy = vi
+        .spyOn(HTMLAnchorElement.prototype, 'click')
+        .mockImplementation(() => {});
+
+      const { result } = renderHook(() => useFileReceive(config));
+
+      // First fallback transfer: metadata → approve → one chunk, then
+      // abandoned (no EOF). isMetaDataReceivedRef is cleared afterwards as
+      // generateNewId() would on reconnect — the hook-local blob refs are not.
+      const firstMetadata = JSON.stringify({
+        fileName: 'first.txt',
+        fileType: 'text/plain',
+        fileSize: 3,
+      });
+      await act(async () => { await result.current.handleMessage({ data: firstMetadata }); });
+      await act(async () => { await result.current.askForLocation(); });
+      await act(async () => {
+        await result.current.handleMessage({
+          data: encodeChunk(0, new Uint8Array([9, 9, 9])),
+        });
+      });
+      config.isMetaDataReceivedRef.current = false; // simulate generateNewId reset
+
+      // New transfer starts on the same page (new metadata)
+      const metadata = JSON.stringify({
+        fileName: 'second.txt',
+        fileType: 'text/plain',
+        fileSize: 4,
+      });
+      await act(async () => { await result.current.handleMessage({ data: metadata }); });
+
+      await act(async () => { await result.current.askForLocation(); });
+      await act(async () => {
+        await result.current.handleMessage({
+          data: encodeChunk(0, new Uint8Array([1, 2, 3, 4])),
+        });
+      });
+      await act(async () => { await result.current.handleMessage({ data: '__EOF__' }); });
+
+      // Download must contain only the second file's 4 bytes, not 3 + 4
+      const blob = global.URL.createObjectURL.mock.calls.at(-1)[0];
+      expect(blob.size).toBe(4);
+
+      clickSpy.mockRestore();
     });
   });
 
@@ -576,10 +854,7 @@ describe('useFileReceive Hook', () => {
       // Set lastUpdateTimeRef to current time so first chunk doesn't trigger update
       config.lastUpdateTimeRef.current = Date.now();
       
-      const chunk1 = new ArrayBuffer(1024);
-      Object.defineProperty(chunk1, 'byteLength', { value: 1024 });
-      
-      const event1 = { data: chunk1 };
+      const event1 = { data: framedChunk(0, 1024) };
       const { result } = renderHook(() => useFileReceive(config));
 
       await act(async () => {
@@ -592,12 +867,11 @@ describe('useFileReceive Hook', () => {
       // Wait for 500ms to pass
       vi.useFakeTimers();
       
-      const chunk2 = new ArrayBuffer(1024);
-      Object.defineProperty(chunk2, 'byteLength', { value: 1024 });
+      const event2 = { data: framedChunk(1, 1024) };
       
       await act(async () => {
         vi.advanceTimersByTime(600); // Advance 600ms
-        await result.current.handleMessage({ data: chunk2 });
+        await result.current.handleMessage(event2);
       });
 
       // Second chunk should update speed (after 500ms window)
@@ -612,10 +886,7 @@ describe('useFileReceive Hook', () => {
       config.isMetaDataReceivedRef.current = true;
       config.writableStream.current = mockWritableStream;
       
-      const chunk1 = new ArrayBuffer(256);
-      Object.defineProperty(chunk1, 'byteLength', { value: 256 });
-      
-      const event1 = { data: chunk1 };
+      const event1 = { data: framedChunk(0, 256) };
       const { result } = renderHook(() => useFileReceive(config));
 
       await act(async () => {
@@ -631,10 +902,7 @@ describe('useFileReceive Hook', () => {
       config.writableStream.current = mockWritableStream;
       config.lastUpdateTransferRef.current = 0; // Reset throttle for test
       
-      const chunk1 = new ArrayBuffer(256);
-      Object.defineProperty(chunk1, 'byteLength', { value: 256 });
-      
-      const event1 = { data: chunk1 };
+      const event1 = { data: framedChunk(0, 256) };
       const { result } = renderHook(() => useFileReceive(config));
 
       await act(async () => {
@@ -642,12 +910,9 @@ describe('useFileReceive Hook', () => {
       });
 
       // Second chunk - total should be (512 / 1024) * 100 = 50%
-      const chunk2 = new ArrayBuffer(256);
-      Object.defineProperty(chunk2, 'byteLength', { value: 256 });
-      
       config.lastUpdateTransferRef.current = 0; // Reset throttle for second update
       await act(async () => {
-        await result.current.handleMessage({ data: chunk2 });
+        await result.current.handleMessage({ data: framedChunk(1, 256) });
       });
 
       expect(config.setTransferCompletion).toHaveBeenCalledWith(50);

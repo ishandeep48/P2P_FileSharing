@@ -767,6 +767,37 @@ describe('useUIState Hook', () => {
 
       expect(result.current.canSendData.current).toBe(false);
     });
+
+    it('should call retryChunkRef when a nack message is received', () => {
+      const retryChunkRef = { current: vi.fn() };
+
+      const { result } = renderHook(() => useUIState({
+        socketRef: mockSocketRef,
+        peerRef: mockPeerRef,
+        reconnect: mockReconnect,
+        rtcConfig: mockRtcConfig,
+        retryChunkRef,
+      }));
+
+      result.current.dataChannel.current = {
+        bufferedAmountLowThreshold: null,
+        onmessage: null,
+      };
+
+      act(() => {
+        result.current.senderDataChannelEvents();
+      });
+
+      // Receiver reports chunk 2 as corrupted
+      const messageEvent = { data: JSON.stringify({ nack: 2 }) };
+      act(() => {
+        if (result.current.dataChannel.current.onmessage) {
+          result.current.dataChannel.current.onmessage(messageEvent);
+        }
+      });
+
+      expect(retryChunkRef.current).toHaveBeenCalledWith(2);
+    });
   });
 
   describe('handleWantsCloseCleanup Handler', () => {

@@ -56,6 +56,9 @@ function App() {
 
   // ─── Refs for runtime values (fileReceiveHooks changes on every render) ──
   const fileReceiveHooksRef = useRef(null);
+
+  // ─── Chunk retry ref (receiver NACKs a corrupt chunk → sender retransmits it) ──
+  const retryChunkRef = useRef(null);
   
   // ─── UI State Hook ────────────────────────────────────────────────
   const {
@@ -71,7 +74,7 @@ function App() {
     setTransferCompletion, setSpeed, setReceiverSpeed, setAverageSpeed,
     setIsReadyToDownload, setShowApprove, setWantsClose,
   } = useUIState({ 
-    socketRef, dataChannel, peerRef, reconnect, rtcConfig,
+    socketRef, dataChannel, peerRef, reconnect, rtcConfig, retryChunkRef,
     onReconnect: () => {
       if (socketRef.current) {
         console.log("[onReconnect] Attaching handlers via hook");
@@ -108,6 +111,7 @@ function App() {
     dataChannel, setTransferCompletion, setSpeed, byteSentRef,
     lastSenderChunkTimeRef, lastSenderBytesSentRef,
     lastUpdateTimeRef, lastUpdateTransferRef, canSendData, fileSizeRef, logConnectionType,
+    retryChunkRef,
   });
 
   // ─── File Receive Hook ──────────────────────────────────────────────

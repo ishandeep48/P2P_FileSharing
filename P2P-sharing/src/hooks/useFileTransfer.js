@@ -1,5 +1,6 @@
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 import { PROGRESS_POLL_INTERVAL } from "../context/P2PContext";
+import { CHUNK_SIZE, encodeChunk } from "../utils/transfer";
 
 /**
  * useFileTransfer - Encapsulates WebRTC file upload logic with chunking, throttling, and progress tracking.
@@ -23,6 +24,8 @@ import { PROGRESS_POLL_INTERVAL } from "../context/P2PContext";
  * @param {React.RefObject} config.canSendData - Ref indicating if data channel is ready
  * @param {React.RefObject} config.fileSizeRef - Ref storing total file size
  * @param {Function} [config.logConnectionType] - Optional callback to log connection type at transfer start
+ * @param {React.RefObject} [config.retryChunkRef] - Ref populated with retryChunk(index); the sender's
+ *   onmessage handler calls it when the receiver NACKs a corrupted chunk
  * 
  * @returns {Object} - Contains the uploadFile function
  * @returns {Function} return.uploadFile - Async function to initiate file upload
@@ -40,7 +43,39 @@ function useFileTransfer(config) {
     canSendData,
     fileSizeRef,
     logConnectionType,
+    retryChunkRef,
   } = config;
+
+  // File currently being uploaded — kept so corrupted chunks can be re-sent on NACK.
+  const currentFileRef = useRef(null);
+
+  /**
+   * Re-sends a single chunk (sender side of the NACK/retry protocol).
+   * Called when the receiver reports a corrupted chunk via { nack: index }.
+   * The chunk is re-read from the File at offset index * CHUNK_SIZE.
+   *
+   * @param {number} index - zero-based chunk index to retransmit
+   */
+  const retryChunk = useCallback(async (index) => {
+    const file = currentFileRef.current;
+    const channel = dataChannel.current;
+    if (!file || !channel || channel.readyState !== "open") return;
+
+    const start = index * CHUNK_SIZE;
+    if (start >= file.size) return; // stale or unknown chunk index
+
+    const payload = await file
+      .slice(start, Math.min(start + CHUNK_SIZE, file.size))
+      .arrayBuffer();
+    if (channel.readyState !== "open") return; // may have closed during the read
+
+    channel.send(encodeChunk(index, payload));
+  }, [dataChannel]);
+
+  // Keep the ref current so the sender's onmessage handler always reaches retryChunk.
+  if (retryChunkRef) {
+    retryChunkRef.current = retryChunk;
+  }
 
   /**
    * Uploads a file over the data channel with chunking and progress tracking.
@@ -58,8 +93,9 @@ function useFileTransfer(config) {
 
       // ─── Configuration Constants ──────────────────────────────────────
       const MAX_BUFFERED_AMOUNT = 15 * 1024 * 1024; // 15 MB - throttle when buffer exceeds this
-      const CHUNK_SIZE = 256 * 1024;                 // 256 KB - size of each chunk to send
       const THROTTLE_DELAY = 5;                      // 5ms - delay between buffer checks
+
+      currentFileRef.current = file;
 
       // ─── Reset Progress Tracking State ────────────────────────────────
       setTransferCompletion(0);
@@ -99,6 +135,7 @@ function useFileTransfer(config) {
       // ─── Stream File in Chunks ──────────────────────────────────────
       const stream = file.stream();
       const reader = stream.getReader();
+      let chunkIndex = 0;
 
       try {
         while (true) {
@@ -130,7 +167,10 @@ function useFileTransfer(config) {
             }
 
             try {
-              dataChannel.current.send(chunk);
+              // Frame the chunk with its index + CRC-32 so the receiver can
+              // verify it and NACK it for retransmission when corrupted.
+              dataChannel.current.send(encodeChunk(chunkIndex, chunk));
+              chunkIndex += 1;
 
               // ─── Speed Calculation ──────────────────────────────────
               const now = Date.now();

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import useFileTransfer from '../src/hooks/useFileTransfer';
+import { checksum32, decodeChunk } from '../src/utils/transfer';
 
 // Mock RTCDataChannel
 const createMockDataChannel = () => ({
@@ -37,6 +38,13 @@ class MockFile {
       },
     });
   }
+
+  // Minimal File.slice stub — retryChunk reads retransmit payloads through it.
+  slice(start, end) {
+    const data = new TextEncoder().encode(this.content);
+    const sliced = data.slice(start, end);
+    return { arrayBuffer: () => Promise.resolve(sliced.buffer) };
+  }
 }
 
 describe('useFileTransfer Hook', () => {
@@ -59,6 +67,7 @@ describe('useFileTransfer Hook', () => {
     const canSendData = { current: true }; // Ready to send immediately
     const fileSizeRef = { current: null };
     const logConnectionType = vi.fn();
+    const retryChunkRef = { current: null };
 
     config = {
       dataChannel: mockDataChannel,
@@ -72,6 +81,7 @@ describe('useFileTransfer Hook', () => {
       canSendData,
       fileSizeRef,
       logConnectionType,
+      retryChunkRef,
     };
   });
 
@@ -247,6 +257,70 @@ describe('useFileTransfer Hook', () => {
       );
 
       expect(eofCalls.length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('Chunk Framing & Retry', () => {
+    it('should send chunks framed with index and checksum', async () => {
+      const file = new MockFile('hello world', 'test.txt');
+      const { result } = renderHook(() => useFileTransfer(config));
+
+      await act(async () => {
+        await result.current.uploadFile(file);
+      });
+
+      // send call order: [metadata, chunk 0, "__EOF__"]
+      const chunkFrame = mockDataChannel.current.send.mock.calls[1][0];
+      expect(chunkFrame).toBeInstanceOf(ArrayBuffer);
+
+      const view = new DataView(chunkFrame);
+      expect(view.getUint32(0)).toBe(0); // chunk index
+      const payload = new Uint8Array(chunkFrame.slice(8));
+      expect(view.getUint32(4)).toBe(checksum32(payload));
+      expect(new TextDecoder().decode(payload)).toBe('hello world');
+    });
+
+    it('should retransmit the requested chunk when retryChunkRef is called', async () => {
+      // 300KB file → 2 chunks (256KB + 44KB)
+      const file = new MockFile('x'.repeat(300 * 1024), 'large.txt');
+
+      const { result } = renderHook(() => useFileTransfer(config));
+
+      await act(async () => {
+        await result.current.uploadFile(file);
+      });
+
+      expect(typeof config.retryChunkRef.current).toBe('function');
+
+      // NACK for chunk 1 → sender must retransmit it
+      await act(async () => {
+        await config.retryChunkRef.current(1);
+      });
+
+      const lastFrame = mockDataChannel.current.send.mock.calls.at(-1)[0];
+      const decoded = decodeChunk(lastFrame);
+      expect(decoded.index).toBe(1);
+      expect(decoded.ok).toBe(true);
+      expect(new TextDecoder().decode(new Uint8Array(decoded.payload))).toBe(
+        'x'.repeat(44 * 1024)
+      );
+    });
+
+    it('should ignore retry requests for stale or unknown chunk indexes', async () => {
+      const file = new MockFile('small', 'test.txt');
+      const { result } = renderHook(() => useFileTransfer(config));
+
+      await act(async () => {
+        await result.current.uploadFile(file);
+      });
+
+      const sendsBefore = mockDataChannel.current.send.mock.calls.length;
+
+      await act(async () => {
+        await config.retryChunkRef.current(99); // beyond end of file
+      });
+
+      expect(mockDataChannel.current.send.mock.calls.length).toBe(sendsBefore);
     });
   });
 

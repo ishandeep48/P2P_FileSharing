@@ -17,9 +17,10 @@ import { useState, useRef, useCallback, useEffect } from "react";
  * @param {Function} deps.reconnect - Reconnection function from useSocketIO
  * @param {Object} deps.rtcConfig - WebRTC configuration object
  * @param {Function} [deps.onReconnect] - Callback invoked synchronously after reconnect (for attaching socket handlers)
+ * @param {React.RefObject} [deps.retryChunkRef] - Ref holding the sender's retryChunk(index); called when the receiver NACKs a corrupted chunk
  * @returns {Object} State variables and action handlers
  */
-function useUIState({ socketRef, dataChannel: sharedDataChannel, peerRef: externalPeerRef, reconnect, rtcConfig, onReconnect }) {
+function useUIState({ socketRef, dataChannel: sharedDataChannel, peerRef: externalPeerRef, reconnect, rtcConfig, onReconnect, retryChunkRef }) {
   // ─── Connection State ────────────────────────────────────────────────
   const [connectionId, setConnectionId] = useState("");
   const [dataChOpen, setDataChOpen] = useState(false);
@@ -170,15 +171,17 @@ function useUIState({ socketRef, dataChannel: sharedDataChannel, peerRef: extern
         // EOF ACK Received
       } else if (typeof event.data == "string") {
         const parsedData = JSON.parse(event.data);
-        const { status } = parsedData;
-        if (status) {
+        if (parsedData.nack !== undefined) {
+          // Receiver found a corrupted chunk — retransmit it
+          retryChunkRef?.current?.(parsedData.nack);
+        } else if (parsedData.status) {
           canSendData.current = true;
-        } else if (!status) {
+        } else if (!parsedData.status) {
           canSendData.current = false;
         }
       }
     };
-  }, []);
+  }, [retryChunkRef]);
 
   // ─── Internal Effects ───────────────────────────────────────────────
 
